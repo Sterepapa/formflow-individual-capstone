@@ -1,0 +1,10 @@
+# Sensitive files
+.env
+.env.*
+*.pem
+*.key
+
+# Unnecessary files
+*.log
+.git/
+node_modules/
