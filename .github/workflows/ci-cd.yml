@@ -1,0 +1,254 @@
+
+name: FormFlow CI-CD
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: formflow-production
+  cancel-in-progress: false
+
+jobs:
+  build-test-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      VM_HOST: ${{ secrets.VM_HOST }}
+      VM_USER: ${{ secrets.VM_USER }}
+      NSG_RG: ${{ secrets.AZURE_NSG_RG }}
+      NSG_NAME: ${{ secrets.AZURE_NSG_NAME }}
+      NSG_RULE: github-ci-${{ github.run_id }}-${{ github.run_attempt }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Generate release version
+        run: |
+          echo "VERSION=sha-${GITHUB_SHA}-run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_ENV"
+
+      - name: Build Docker images
+        run: |
+          docker build \
+            --label org.opencontainers.image.revision="$GITHUB_SHA" \
+            -t "$DOCKERHUB_USERNAME/formflow-backend:$VERSION" \
+            ./backend
+
+          docker build \
+            --label org.opencontainers.image.revision="$GITHUB_SHA" \
+            -t "$DOCKERHUB_USERNAME/formflow-frontend:$VERSION" \
+            ./frontend
+
+      - name: Prepare test configuration
+        run: |
+          printf 'DB_ADMIN_PASSWORD=%s\n' "$(openssl rand -hex 24)" > .env.ci
+          printf 'DB_PASSWORD=%s\n' "$(openssl rand -hex 24)" >> .env.ci
+
+          cat > /tmp/test-release.env <<EOF
+          BACKEND_IMAGE=$DOCKERHUB_USERNAME/formflow-backend:$VERSION
+          FRONTEND_IMAGE=$DOCKERHUB_USERNAME/formflow-frontend:$VERSION
+          APP_VERSION=$VERSION
+          GIT_COMMIT=$GITHUB_SHA
+          EOF
+
+      - name: Start integration test environment
+        run: |
+          docker compose -p formflow-ci \
+            --env-file .env.ci \
+            --env-file /tmp/test-release.env \
+            -f docker-compose.prod.yml \
+            up -d --wait --wait-timeout 120
+
+      - name: Test application and database
+        run: |
+          curl -fsS http://localhost/api/health
+
+          curl -fsS http://localhost/api/version | \
+            python3 -c 'import json,sys,os; assert json.load(sys.stdin)["version"] == os.environ["VERSION"]'
+
+          STATUS=$(curl -fsS -o /tmp/submission.json \
+            -w '%{http_code}' \
+            -X POST http://localhost/api/submissions \
+            -H "Content-Type: application/json" \
+            -d '{"name":"CI Test","email":"ci@example.com","message":"Automated integration test"}')
+
+          test "$STATUS" = "201"
+
+          curl -fsS http://localhost/api/submissions | \
+            grep -F "Automated integration test"
+
+          echo "Integration tests passed."
+
+      - name: Display logs if tests fail
+        if: failure()
+        run: |
+          docker compose -p formflow-ci \
+            --env-file .env.ci \
+            --env-file /tmp/test-release.env \
+            -f docker-compose.prod.yml logs
+
+      - name: Clean test environment
+        if: always()
+        run: |
+          if [ -f .env.ci ] && [ -f /tmp/test-release.env ]; then
+            docker compose -p formflow-ci \
+              --env-file .env.ci \
+              --env-file /tmp/test-release.env \
+              -f docker-compose.prod.yml down -v
+          fi
+
+      - name: Authenticate to Docker Hub
+        env:
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          printf '%s' "$DOCKERHUB_TOKEN" | \
+            docker login -u "$DOCKERHUB_USERNAME" --password-stdin
+
+      - name: Push tested images
+        run: |
+          docker push "$DOCKERHUB_USERNAME/formflow-backend:$VERSION"
+          docker push "$DOCKERHUB_USERNAME/formflow-frontend:$VERSION"
+
+      - name: Generate production release manifest
+        run: |
+          BACKEND_DIGEST=$(docker buildx imagetools inspect \
+            "$DOCKERHUB_USERNAME/formflow-backend:$VERSION" | \
+            awk '$1 == "Digest:" {print $2; exit}')
+
+          FRONTEND_DIGEST=$(docker buildx imagetools inspect \
+            "$DOCKERHUB_USERNAME/formflow-frontend:$VERSION" | \
+            awk '$1 == "Digest:" {print $2; exit}')
+
+          [[ "$BACKEND_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          [[ "$FRONTEND_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+
+          cat > /tmp/production-release.env <<EOF
+          BACKEND_IMAGE=$DOCKERHUB_USERNAME/formflow-backend@$BACKEND_DIGEST
+          FRONTEND_IMAGE=$DOCKERHUB_USERNAME/formflow-frontend@$FRONTEND_DIGEST
+          APP_VERSION=$VERSION
+          GIT_COMMIT=$GITHUB_SHA
+          EOF
+
+          cat /tmp/production-release.env
+
+      - name: Authenticate to Azure
+        id: azure_login
+        uses: azure/login@v2.4.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Temporarily authorize runner SSH access
+        id: open_ssh
+        run: |
+          RUNNER_IP=$(curl -4fsS https://api.ipify.org)
+
+          USED=$(az network nsg rule list \
+            -g "$NSG_RG" \
+            --nsg-name "$NSG_NAME" \
+            --query '[].priority' -o tsv)
+
+          PRIORITY=3000
+
+          while grep -qx "$PRIORITY" <<< "$USED"; do
+            PRIORITY=$((PRIORITY + 1))
+          done
+
+          test "$PRIORITY" -le 4096
+
+          az network nsg rule create \
+            -g "$NSG_RG" \
+            --nsg-name "$NSG_NAME" \
+            -n "$NSG_RULE" \
+            --priority "$PRIORITY" \
+            --source-address-prefixes "$RUNNER_IP/32" \
+            --source-port-ranges '*' \
+            --destination-address-prefixes '*' \
+            --destination-port-ranges 22 \
+            --protocol Tcp \
+            --direction Inbound \
+            --access Allow \
+            --output none
+
+      - name: Configure secure SSH
+        env:
+          VM_SSH_KEY: ${{ secrets.VM_SSH_KEY }}
+          VM_KNOWN_HOSTS: ${{ secrets.VM_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+
+          printf '%s\n' "$VM_SSH_KEY" > ~/.ssh/formflow-ci-key
+          printf '%s\n' "$VM_KNOWN_HOSTS" > ~/.ssh/known_hosts
+
+          chmod 600 ~/.ssh/formflow-ci-key ~/.ssh/known_hosts
+
+      - name: Deploy to Azure
+        run: |
+          TARGET="$VM_USER@$VM_HOST"
+
+          SSH_OPTIONS=(
+            -i "$HOME/.ssh/formflow-ci-key"
+            -o IdentitiesOnly=yes
+            -o StrictHostKeyChecking=yes
+            -o BatchMode=yes
+            -o ConnectTimeout=10
+          )
+
+          for attempt in {1..12}; do
+            if ssh "${SSH_OPTIONS[@]}" "$TARGET" true; then
+              break
+            fi
+
+            if [ "$attempt" -eq 12 ]; then
+              exit 1
+            fi
+
+            sleep 5
+          done
+
+          ssh "${SSH_OPTIONS[@]}" "$TARGET" \
+            'mkdir -p ~/formflow/scripts ~/formflow/releases'
+
+          scp "${SSH_OPTIONS[@]}" \
+            scripts/deploy.sh scripts/rollback.sh \
+            "$TARGET:/home/$VM_USER/formflow/scripts/"
+
+          MANIFEST="releases/candidate-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.env"
+
+          scp "${SSH_OPTIONS[@]}" \
+            /tmp/production-release.env \
+            "$TARGET:/home/$VM_USER/formflow/$MANIFEST"
+
+          ssh "${SSH_OPTIONS[@]}" "$TARGET" \
+            "cd ~/formflow && bash scripts/deploy.sh '$MANIFEST'"
+
+      - name: Verify public deployment
+        run: |
+          curl -fsS "http://$VM_HOST/api/health"
+
+          curl -fsS "http://$VM_HOST/api/version" | \
+            python3 -c 'import json,sys,os; assert json.load(sys.stdin)["version"] == os.environ["VERSION"]'
+
+          echo "Public deployment verified."
+
+      - name: Remove temporary SSH access
+        if: always() && steps.azure_login.outcome == 'success' && steps.open_ssh.outcome != 'skipped'
+        run: |
+          az network nsg rule delete \
+            -g "$NSG_RG" \
+            --nsg-name "$NSG_NAME" \
+            -n "$NSG_RULE"
+
+      - name: Remove deployment private key
+        if: always()
+        run: rm -f ~/.ssh/formflow-ci-key
