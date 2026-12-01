@@ -1,0 +1,85 @@
+
+name: formflow
+
+services:
+  database:
+    image: postgres:16-alpine
+    restart: unless-stopped
+
+    environment:
+      POSTGRES_DB: formflow
+      POSTGRES_USER: formflow_admin
+      POSTGRES_PASSWORD: ${DB_ADMIN_PASSWORD:?Required}
+      APP_DB_PASSWORD: ${DB_PASSWORD:?Required}
+
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./database/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./database/app-role.sql:/docker-entrypoint-initdb.d/02-app-role.sql:ro
+
+    networks:
+      - db-net
+
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U formflow_admin -d formflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  backend:
+    image: ${BACKEND_IMAGE:?Required}
+    restart: unless-stopped
+
+    environment:
+      DB_HOST: database
+      DB_PORT: 5432
+      DB_NAME: formflow
+      DB_USER: formflow_user
+      DB_PASSWORD: ${DB_PASSWORD:?Required}
+      APP_VERSION: ${APP_VERSION:?Required}
+      GIT_COMMIT: ${GIT_COMMIT:?Required}
+
+    networks:
+      - app-net
+      - db-net
+
+    depends_on:
+      database:
+        condition: service_healthy
+
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=5)"]
+      interval: 10s
+      timeout: 8s
+      retries: 5
+
+  frontend:
+    image: ${FRONTEND_IMAGE:?Required}
+    restart: unless-stopped
+
+    ports:
+      - "80:80"
+
+    networks:
+      - app-net
+
+    depends_on:
+      backend:
+        condition: service_healthy
+
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/api/health"]
+      interval: 15s
+      timeout: 8s
+      retries: 5
+
+networks:
+  app-net:
+    driver: bridge
+
+  db-net:
+    driver: bridge
+    internal: true
+
+volumes:
+  postgres_data:
