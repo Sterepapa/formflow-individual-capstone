@@ -187,7 +187,7 @@ jobs:
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
 
-          printf '%s\n' "$VM_SSH_KEY" > ~/.ssh/formflow-ci-key
+          printf '%s' "$VM_SSH_KEY" | base64 --decode > ~/.ssh/formflow-ci-key
           printf '%s\n' "$VM_KNOWN_HOSTS" > ~/.ssh/known_hosts
 
           chmod 600 ~/.ssh/formflow-ci-key ~/.ssh/known_hosts
