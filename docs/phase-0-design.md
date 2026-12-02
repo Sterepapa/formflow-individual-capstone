@@ -180,3 +180,55 @@ The database password will be provided to the backend and PostgreSQL containers 
 This approach separates sensitive credentials from source code and container images while allowing automated application deployment.
 
 Protected environment files and GitHub Actions Secrets provide a practical and cost-conscious secrets management approach for the capstone. A dedicated secrets management service, such as Azure Key Vault, may be considered as a future improvement.
+
+## 2.4 Final Implementation Review and Design Deviations
+
+Following the successful implementation and verification of FormFlow, the original design decisions were reviewed against the deployed system.
+
+### Versioning Strategy
+
+The original design proposed combining semantic versioning with Git commit-based release tags.
+
+The final implementation uses unique tags containing the Git commit SHA, GitHub Actions run ID and run attempt number, together with immutable Docker image digests.
+
+Semantic version tags were deferred because the implemented strategy already satisfies the client's requirements for precise release identification, deployment traceability and reliable rollback.
+
+### Release Manifest
+
+The implemented production release manifest contains the application release identifier, Git commit SHA and exact frontend and backend image references by digest.
+
+Deployment timestamps and verification results are recorded separately in GitHub Actions execution logs rather than inside the release manifest.
+
+### Extended Secrets Management
+
+The original database credential design was improved by introducing separate PostgreSQL administrator and restricted application accounts.
+
+Both production database passwords are stored in the protected environment file on the Azure VM.
+
+The implementation also introduced separate administrator and CI/CD SSH keys, verified SSH host identity, Azure OpenID Connect authentication and scoped Azure RBAC permissions.
+
+GitHub Actions temporarily authorizes its runner's SSH connection and removes the authorization after deployment.
+
+The application repositories on Docker Hub are public, allowing the production VM to pull application images without requiring a separate registry credential.
+
+### Integration Testing
+
+A temporary integration testing environment is created within GitHub Actions before application images are published and deployed.
+
+This provides pre-deployment verification without requiring a second permanent staging virtual machine.
+
+### Rollback Verification
+
+The rollback procedure was implemented using reusable deployment and rollback scripts.
+
+Testing successfully restored a previous release identified by different image digests and a distinct release identifier.
+
+Both releases originated from the same Git commit. The test therefore demonstrated artifact-level rollback rather than rollback between different source revisions.
+
+All three application containers remained healthy, and both existing database records were preserved.
+
+### Final Design Conclusion
+
+The implemented system remains consistent with the original three-tier architecture and satisfies the client's core requirements for automated deployment, release traceability, reliable rollback and cost-conscious infrastructure.
+
+The documented deviations do not change the fundamental architectural objectives of the project.
